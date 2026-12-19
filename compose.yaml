@@ -17,7 +17,10 @@ services:
 
   app:
     build: ./app
-    env_file: .env
+    # Só o endereço do gateway e a chave do próprio gateway. Nenhuma chave de provider.
+    environment:
+      GATEWAY_URL: http://gateway:4000
+      GATEWAY_API_KEY: ${HELPDESK_GATEWAY_KEY}
     volumes:
       - ./data:/data:ro
     healthcheck:
@@ -26,5 +29,41 @@ services:
       timeout: 3s
       retries: 20
     depends_on:
+      gateway:
+        condition: service_healthy
+
+  # AI Gateway (ADR 0001). As chaves dos providers vivem só aqui.
+  gateway:
+    image: ghcr.io/berriai/litellm:v1.102.1
+    entrypoint: ["python", "/gateway/bootstrap.py"]
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://litellm:${GATEWAY_DB_PASSWORD}@gateway-db:5432/litellm
+    volumes:
+      - ./gateway:/gateway:ro
+    ports:
+      - "4000:4000"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os, urllib.request; assert os.path.exists('/tmp/gateway-ready'); urllib.request.urlopen('http://127.0.0.1:4000/health/liveliness')"]
+      interval: 3s
+      timeout: 3s
+      retries: 60
+      start_period: 10s
+    depends_on:
       provider-fake:
         condition: service_healthy
+      gateway-db:
+        condition: service_healthy
+
+  # Banco do gateway: chaves virtuais, gasto e orçamentos (ADR 0006).
+  gateway-db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: litellm
+      POSTGRES_PASSWORD: ${GATEWAY_DB_PASSWORD}
+      POSTGRES_DB: litellm
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "litellm", "-d", "litellm"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
