@@ -1,29 +1,98 @@
-# AI Gateway (LiteLLM Proxy). A aplicação só conhece os nomes lógicos (model_name).
-# Trocar o modelo físico de uma capacidade = editar `model` aqui e reiniciar só o gateway.
+# AI Gateway (LiteLLM Proxy) — ADRs 0001 a 0006.
+#
+# A aplicação só conhece os nomes lógicos das capacidades (ticket-classifier, reply-writer,
+# topic-summarizer, order-extractor). Os destinos "-alt" (fallback técnico, outro provider,
+# modelo equivalente) e "-weak" (modelo mini) são internos ao gateway.
+#
+# Trocar o modelo físico de uma capacidade: editar `model` (e api_base/api_key/preços, se o
+# provider mudar) na entrada da capacidade e rodar `docker compose restart gateway`.
+#
+# Preços: copiados da tabela do provider-fake/README.md (US$ por token). Sem eles o LiteLLM
+# calcula custo zero e nenhum orçamento estoura.
+# Timeouts: por tentativa, em segundos (ADR 0004).
+
+x-openai-large: &openai-large
+  model: openai/gpt-fake-large
+  api_base: http://provider-fake:8090/openai/v1
+  api_key: os.environ/FAKE_OPENAI_KEY
+  input_cost_per_token: 0.0000025
+  output_cost_per_token: 0.00001
+x-openai-mini: &openai-mini
+  model: openai/gpt-fake-mini
+  api_base: http://provider-fake:8090/openai/v1
+  api_key: os.environ/FAKE_OPENAI_KEY
+  input_cost_per_token: 0.00000015
+  output_cost_per_token: 0.0000006
+x-anthropic-large: &anthropic-large
+  model: anthropic/claude-fake-large
+  api_base: http://provider-fake:8090/anthropic
+  api_key: os.environ/FAKE_ANTHROPIC_KEY
+  input_cost_per_token: 0.000003
+  output_cost_per_token: 0.000015
+x-anthropic-mini: &anthropic-mini
+  model: anthropic/claude-fake-mini
+  api_base: http://provider-fake:8090/anthropic
+  api_key: os.environ/FAKE_ANTHROPIC_KEY
+  input_cost_per_token: 0.0000008
+  output_cost_per_token: 0.000004
+
 model_list:
-  - model_name: ticket-classifier          # F1 Classificar ticket
-    litellm_params:
-      model: openai/gpt-fake-large
-      api_base: http://provider-fake:8090/openai/v1
-      api_key: os.environ/FAKE_OPENAI_KEY
+  # F1 Classificar ticket: síncrono, orçamento de 3 s. Mini dá a mesma saída -> fallback fraco OK.
+  - model_name: ticket-classifier
+    litellm_params: {<<: *openai-large, timeout: 3}
+  - model_name: ticket-classifier-alt
+    litellm_params: {<<: *anthropic-large, timeout: 3}
+  - model_name: ticket-classifier-weak
+    litellm_params: {<<: *openai-mini, timeout: 3}
 
-  - model_name: reply-writer               # F2 Sugerir resposta
-    litellm_params:
-      model: anthropic/claude-fake-large
-      api_base: http://provider-fake:8090/anthropic
-      api_key: os.environ/FAKE_ANTHROPIC_KEY
+  # F2 Sugerir resposta: streaming. timeout = espera máxima por bytes antes de desistir do destino.
+  - model_name: reply-writer
+    litellm_params: {<<: *anthropic-large, timeout: 25, stream_timeout: 3}
+  - model_name: reply-writer-alt
+    litellm_params: {<<: *openai-large, timeout: 25, stream_timeout: 3}
+  - model_name: reply-writer-weak
+    litellm_params: {<<: *anthropic-mini, timeout: 25, stream_timeout: 3}
 
-  - model_name: topic-summarizer           # F3 Relatório de temas
-    litellm_params:
-      model: anthropic/claude-fake-large
-      api_base: http://provider-fake:8090/anthropic
-      api_key: os.environ/FAKE_ANTHROPIC_KEY
+  # F3 Relatório de temas: assíncrono, lotes de ~6.600 tokens (~10 s no large).
+  - model_name: topic-summarizer
+    litellm_params: {<<: *anthropic-large, timeout: 20}
+  - model_name: topic-summarizer-alt
+    litellm_params: {<<: *openai-large, timeout: 20}
+  - model_name: topic-summarizer-weak
+    litellm_params: {<<: *anthropic-mini, timeout: 20}
 
-  - model_name: order-extractor            # F4 Extrair dados do pedido
-    litellm_params:
-      model: openai/gpt-fake-large
-      api_base: http://provider-fake:8090/openai/v1
-      api_key: os.environ/FAKE_OPENAI_KEY
+  # F4 Extrair dados do pedido: sem fallback fraco (o mini troca pedido por nota fiscal).
+  - model_name: order-extractor
+    litellm_params: {<<: *openai-large, timeout: 3}
+  - model_name: order-extractor-alt
+    litellm_params: {<<: *anthropic-large, timeout: 3}
+
+router_settings:
+  # Retry limitado, só para falhas transitórias, com backoff exponencial + jitter do LiteLLM
+  # (0,5 s * 2^n + até 0,75 s). Timeout não é repetido no mesmo destino: o orçamento de
+  # latência já foi gasto, a próxima tentativa vai para o fallback.
+  num_retries: 1
+  retry_policy:
+    InternalServerErrorRetries: 1
+    RateLimitErrorRetries: 1
+    TimeoutErrorRetries: 0
+    BadRequestErrorRetries: 0
+    AuthenticationErrorRetries: 0
+    ContentPolicyViolationErrorRetries: 0
+  retry_after: 0.5
+  # Sem circuit breaker (fora de escopo): cada requisição percorre a cadeia inteira, e o
+  # /admin/calls mostra exatamente as tentativas declaradas no README.
+  disable_cooldowns: true
+  fallbacks:
+    - ticket-classifier: [ticket-classifier-alt, ticket-classifier-weak]
+    - reply-writer: [reply-writer-alt, reply-writer-weak]
+    - topic-summarizer: [topic-summarizer-alt, topic-summarizer-weak]
+    - order-extractor: [order-extractor-alt]
+
+litellm_settings:
+  # Uma única camada de retry: a do router (acima). A aplicação usa max_retries=0.
+  num_retries: 0
+  drop_params: true
 
 general_settings:
   master_key: os.environ/LITELLM_MASTER_KEY

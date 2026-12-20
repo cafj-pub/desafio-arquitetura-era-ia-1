@@ -2,6 +2,21 @@
   {
     "key_env": "HELPDESK_GATEWAY_KEY",
     "key_alias": "helpdesk-app",
-    "models": ["ticket-classifier", "reply-writer", "topic-summarizer", "order-extractor"]
+    "models": ["ticket-classifier", "reply-writer", "topic-summarizer", "order-extractor"],
+    "max_budget": 50,
+    "budget_duration": "30d",
+    "rpm_limit": 600
+  },
+  {
+    "key_env": "SANDBOX_GATEWAY_KEY",
+    "key_alias": "helpdesk-sandbox",
+    "models": ["ticket-classifier", "reply-writer"],
+    "max_budget": 0.005
+  },
+  {
+    "key_env": "PARTNER_GATEWAY_KEY",
+    "key_alias": "parceiro-integracao",
+    "models": ["ticket-classifier"],
+    "rpm_limit": 2
   }
 ]
